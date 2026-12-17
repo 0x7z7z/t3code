@@ -6,6 +6,7 @@ It only listens on 127.0.0.1 and every API call needs the token baked into the p
 """
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -44,12 +45,76 @@ AUDIO_TYPES = {".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", "
                ".aiff": "audio/aiff", ".wma": "audio/x-ms-wma", ".mp4": "video/mp4", ".mov": "video/quicktime",
                ".m4v": "video/mp4", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo", ".mxf": "application/mxf"}
 MODE_LABELS = {"sandwich": "Silence, breaths, then silence", "both": "Silence, then breaths",
-               "silence": "Silence only", "breaths": "Breaths only"}
+               "silence": "Silence only", "breaths": "Breaths only",
+               "transcribe": "Transcribe only"}
+TRANSCRIPT_TARGETS = ("final", "silence", "breaths", "original")
+KNOWN_MODELS = (
+    ("large-v3", "large-v3 — Most accurate (best for names & anime terms)"),
+    ("large-v3-turbo", "large-v3-turbo — Fast & high accuracy"),
+    ("medium.en", "medium.en — Balanced (fast, English)"),
+    ("small.en", "small.en — Fastest (lighter English model)"),
+)
+MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 lock = threading.Lock()
 job = None          # The one running or last finished job.
 served = set()      # Files the page may play: inputs and outputs of this session's jobs.
+
+
+def hf_hub_cache():
+    if os.environ.get("HF_HUB_CACHE"):
+        return Path(os.environ["HF_HUB_CACHE"])
+    if os.environ.get("HF_HOME"):
+        return Path(os.environ["HF_HOME"]) / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def installed_whisper_models(cache_dir=None):
+    """Detect faster-whisper models already cached in the local HuggingFace hub."""
+    root = Path(cache_dir) if cache_dir else hf_hub_cache()
+    found = set()
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        match = re.match(r"^models--[^-]+--faster-whisper-(.+)$", entry.name)
+        if not match:
+            continue
+        name = match.group(1)
+        if name.endswith("-ct2"):
+            name = name[:-4]
+        if MODEL_NAME_RE.match(name):
+            found.add(name)
+    return found
+
+
+def available_models(cache_dir=None):
+    installed = installed_whisper_models(cache_dir)
+    models = []
+    seen = set()
+    for name, label in KNOWN_MODELS:
+        seen.add(name)
+        models.append({"id": name, "label": label, "installed": name in installed})
+    for extra in sorted(installed - seen):
+        models.append({"id": extra, "label": f"{extra} — Local cached model", "installed": True})
+    default = next((m["id"] for m in models if m["installed"]), "medium.en")
+    return models, default
+
+
+def checked_model(value, cache_dir=None):
+    models, default = available_models(cache_dir)
+    if value is None or value == "":
+        return default
+    if not isinstance(value, str) or not MODEL_NAME_RE.match(value):
+        raise ValueError("Choose a valid WhisperX model.")
+    allowed = {m["id"] for m in models}
+    if value not in allowed:
+        raise ValueError("Choose one of the available WhisperX models.")
+    return value
 
 
 def load_speeds():
@@ -83,26 +148,37 @@ def kill(process):
 
 
 class Job:
-    def __init__(self, source, mode, keep_ms, transcript):
-        self.source, self.mode, self.keep_ms, self.transcript = source, mode, keep_ms, transcript
+    def __init__(self, source, mode, keep_ms, transcript, model=None, transcript_target="final"):
+        self.source, self.mode, self.keep_ms = source, mode, keep_ms
+        self.transcript = True if mode == "transcribe" else bool(transcript)
+        self.model = model or available_models()[1]
+        self.transcript_target = transcript_target if transcript_target in TRANSCRIPT_TARGETS else "final"
         self.started = time.time()
         self.finished = None
         self.control = Path(tempfile.mkdtemp(prefix="axis-vo-studio-"))
         self.progress_file = self.control / "progress.json"
         self.cancel_file = self.control / "stop"
         self.process = None
-        self.phase = "cleanup"
+        self.phase = "transcript" if mode == "transcribe" else "cleanup"
         self.transcript_percent = 0
         self.cancelled = False
         self.error = None
         self.result = None
         self.seconds = audio_seconds(source)
-        self.speed_key = mode + ("+transcript" if transcript else "")
+        self.speed_key = f"{mode}{'+transcript:' + self.model if self.transcript else ''}:v2"
         # Share of the run spent cleaning when a transcript is also made. Breath modes
         # already transcribe once, so the two halves take about the same time.
-        self.cleanup_share = 100 if not transcript else (12 if mode == "silence" else 50)
+        if mode == "transcribe":
+            self.cleanup_share = 0
+        else:
+            self.cleanup_share = 100 if not self.transcript else (12 if mode == "silence" else 50)
 
     def steps(self):
+        if self.mode == "transcribe":
+            labels = [f"Transcribing ({self.model})"]
+            if self.phase == "done":
+                return labels, 1, 100, 100
+            return labels, 0, self.transcript_percent, self.transcript_percent
         try:
             data = json.loads(self.progress_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -112,7 +188,7 @@ class Job:
         step_percent = data.get("stepPercent") if data else None
         cleanup_percent = data["percent"] if data else 0
         if self.transcript:
-            labels = labels + ["Making the transcript"]
+            labels = labels + [f"Making the transcript ({self.model})"]
         if self.phase == "transcript":
             index, step_percent = len(labels) - 1, self.transcript_percent
             cleanup_percent = 100
@@ -137,7 +213,8 @@ class Job:
                 if speed:
                     left = max(0, speed * self.seconds - elapsed)
         return {"source": str(self.source), "mode": self.mode, "modeLabel": MODE_LABELS[self.mode],
-                "keepMs": self.keep_ms, "transcript": self.transcript, "phase": self.phase,
+                "keepMs": self.keep_ms, "transcript": self.transcript, "model": self.model,
+                "transcriptTarget": self.transcript_target, "phase": self.phase,
                 "steps": labels, "index": index, "stepPercent": step_percent, "percent": percent,
                 "elapsed": elapsed, "secondsLeft": left, "audioSeconds": self.seconds,
                 "cancelling": self.cancelled and self.phase not in ("done", "failed", "cancelled"),
@@ -154,13 +231,34 @@ class Job:
         if self.phase == "transcript":
             kill(self.process)
 
+    def transcript_source(self):
+        if self.mode == "transcribe" or self.transcript_target == "original":
+            return self.source
+        if self.transcript_target == "silence" and self.result.get("silencePath"):
+            return Path(self.result["silencePath"])
+        if self.transcript_target == "breaths" and self.result.get("breathsPath"):
+            return Path(self.result["breathsPath"])
+        return Path(self.result["outputPath"])
+
     def run(self):
         try:
-            self.result = self.clean()
-            if self.transcript and not self.cancelled:
-                self.process = None
+            if self.mode == "transcribe":
                 self.phase = "transcript"
-                self.result["transcript"] = self.make_transcript(Path(self.result["outputPath"]))
+                saved = self.make_transcript(self.source)
+                self.result = {"outputPath": str(self.source), "silencePath": None,
+                               "breathsPath": None, "regionsPath": None, "regions": 0,
+                               "beforeSeconds": self.seconds, "afterSeconds": self.seconds,
+                               "transcribedPath": str(self.source), "model": self.model,
+                               "transcript": saved}
+            else:
+                self.result = self.clean()
+                if self.transcript and not self.cancelled:
+                    self.process = None
+                    self.phase = "transcript"
+                    target = self.transcript_source()
+                    self.result["transcribedPath"] = str(target)
+                    self.result["model"] = self.model
+                    self.result["transcript"] = self.make_transcript(target)
             if self.cancelled:
                 raise RuntimeError("cancelled")
             self.phase = "done"
@@ -174,7 +272,8 @@ class Job:
         finally:
             self.finished = time.time()
             if self.result:
-                files = [self.result.get(k) for k in ("outputPath", "silencePath", "breathsPath", "regionsPath")]
+                files = [self.result.get(k) for k in ("outputPath", "silencePath", "breathsPath",
+                                                      "regionsPath", "transcribedPath")]
                 files += list((self.result.get("transcript") or {}).values())
                 for file in files:
                     if file:
@@ -196,7 +295,7 @@ class Job:
             raise RuntimeError("Cleanup gave no result. Check the audio folder before retrying.") from error
 
     def make_transcript(self, audio):
-        """WhisperX on the finished file, so word times match the cleaned audio exactly."""
+        """WhisperX on the selected audio file, so word times match it exactly."""
         # Work next to the output, on the same drive, so the finished files can be
         # renamed into place. Renaming across drives (temp on C:, VO on D:) fails.
         work = Path(tempfile.mkdtemp(prefix=".axis-transcript-", dir=audio.parent))
@@ -210,8 +309,8 @@ class Job:
         with open(log_path, "wb") as log:
             self.process = subprocess.Popen(
                 [sys.executable, "-u", str(TOOLS / "axis_whisperx.py"), str(audio), "--output_dir", str(work),
-                 "--output_format", "all", "--model", "medium.en", "--compute_type", "int8",
-                 "--batch_size", "8", "--device", "cpu", "--print_progress", "True"],
+                 "--output_format", "all", "--model", self.model,
+                 "--device", "auto", "--print_progress", "True"],
                 stdout=log, stderr=subprocess.STDOUT, **NO_WINDOW)
             raw, aligning, read_at = None, False, 0
             while self.process.poll() is None:
@@ -273,12 +372,13 @@ def pick_file():
         root.destroy()
 
 
-def setup_problem(needs_whisperx=False):
+def setup_problem(needs_whisperx=False, needs_cleanup=True):
     """Return a plain message when Python is missing a package Clean VO needs, else None."""
     import importlib.util as util
-    missing = [m for m in ("numpy", "soundfile", "pydub") if not util.find_spec(m)]
-    if missing:
-        return "Clean VO needs " + ", ".join(missing) + ". Run: py -3.12 -m pip install numpy soundfile pydub==0.25.1"
+    if needs_cleanup:
+        missing = [m for m in ("numpy", "soundfile", "pydub") if not util.find_spec(m)]
+        if missing:
+            return "Clean VO needs " + ", ".join(missing) + ". Run: py -3.12 -m pip install numpy soundfile pydub==0.25.1"
     if needs_whisperx and not util.find_spec("whisperx"):
         return "Breath cleanup and transcripts need WhisperX. Run: py -3.12 -m pip install whisperx"
     return None
@@ -315,8 +415,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed(query):
             return self.send(403, {"error": "Forbidden"})
         if url.path == "/api/status":
+            models, default_model = available_models()
             with lock:
-                return self.send(200, {"job": job.snapshot() if job else None, "setup": setup_problem()})
+                return self.send(200, {"job": job.snapshot() if job else None, "setup": setup_problem(),
+                                       "models": models, "defaultModel": default_model})
         if url.path == "/api/audio":
             return self.audio(query.get("path", [""])[0])
         self.send(404, {"error": "Not found"})
@@ -383,17 +485,27 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"path": str(path), "seconds": audio_seconds(path)})
             if url.path == "/api/run":
                 source = checked_audio(body.get("path"))
-                mode, keep_ms = body.get("mode"), body.get("keepMs")
-                if mode not in MODE_LABELS or not isinstance(keep_ms, int) or not 0 <= keep_ms <= 5000:
-                    raise ValueError("Choose a cleanup mode and 0-5000 ms of kept silence.")
-                problem = setup_problem(mode != "silence" or body.get("transcript") is True)
+                mode = body.get("mode")
+                if mode not in MODE_LABELS:
+                    raise ValueError("Choose a cleanup or transcription mode.")
+                keep_ms = 50 if mode == "transcribe" else body.get("keepMs")
+                if not isinstance(keep_ms, int) or not 0 <= keep_ms <= 5000:
+                    raise ValueError("Choose 0-5000 ms of kept silence.")
+                wants_transcript = mode == "transcribe" or body.get("transcript") is True
+                model = checked_model(body.get("model")) if wants_transcript else None
+                transcript_target = body.get("transcriptTarget") or "final"
+                if transcript_target not in TRANSCRIPT_TARGETS:
+                    raise ValueError("Choose which audio copy to transcribe.")
+                problem = setup_problem(needs_whisperx=mode != "silence" or wants_transcript,
+                                        needs_cleanup=mode != "transcribe")
                 if problem:
                     raise ValueError(problem)
                 with lock:
                     if job and job.phase in ("cleanup", "transcript"):
-                        raise ValueError("A VO is already being cleaned. Wait for it or cancel it.")
+                        raise ValueError("A job is already running. Wait for it or cancel it.")
                     served.add(os.path.normcase(str(source)))
-                    job = Job(source, mode, keep_ms, body.get("transcript") is True)
+                    job = Job(source, mode, keep_ms, wants_transcript, model=model,
+                              transcript_target=transcript_target)
                     threading.Thread(target=job.run, daemon=True).start()
                 return self.send(200, {"ok": True})
             if url.path == "/api/cancel":

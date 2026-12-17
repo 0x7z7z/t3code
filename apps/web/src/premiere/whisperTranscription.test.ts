@@ -81,7 +81,7 @@ it("builds versioned artifact instructions with source mapping, optional script 
     "os.replace",
     paths.outputPath,
     '"requestId":"job"',
-    "--compute_type int8",
+    "--device auto",
     "Plan mode",
     "axis_whisperx.py",
     "Never call python -m whisperx directly",

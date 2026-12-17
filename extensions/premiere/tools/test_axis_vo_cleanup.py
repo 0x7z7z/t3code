@@ -172,6 +172,28 @@ def test_silence_matches_reference_including_quiet_fallback(tmp_path, amplitude,
     assert AudioSegment.from_file(output).raw_data == expected.raw_data
 
 
+@pytest.mark.parametrize("subtype", ["PCM_U8", "PCM_16", "PCM_24", "PCM_32"])
+@pytest.mark.parametrize("channels", [1, 2])
+def test_fast_silence_detection_matches_pydub_across_formats(tmp_path, subtype, channels):
+    import axis_vo_cleanup as module
+    from pydub import AudioSegment
+    from pydub.silence import detect_nonsilent
+    sr = 44100
+    rng = np.random.default_rng(17)
+    loud = 0.2 * np.sin(np.arange(sr // 3) * 2 * np.pi * 240 / sr)
+    # Include a near-threshold segment (~ -45 dBFS) to exercise borderline verification.
+    borderline = rng.uniform(-1, 1, sr // 4) * 0.0097
+    quiet = np.zeros(sr // 3)
+    mono = np.r_[quiet, loud, quiet, borderline, quiet, loud, quiet]
+    data = mono if channels == 1 else np.column_stack([mono, mono * 0.9])
+    source = tmp_path / f"{subtype}_{channels}.wav"
+    sf.write(source, data, sr, subtype=subtype)
+    sound = AudioSegment.from_file(source)
+    expected = detect_nonsilent(sound, min_silence_len=100, silence_thresh=-45)
+    got = module._detect_nonsilent_fast(sound, min_silence_len=100, silence_thresh=-45)
+    assert got == expected
+
+
 def test_pipeline_unique_outputs_and_post_silence_transcription(tmp_path, monkeypatch):
     import axis_vo_cleanup as module
     source = tmp_path / "voice.wav"
@@ -189,6 +211,8 @@ def test_pipeline_unique_outputs_and_post_silence_transcription(tmp_path, monkey
     first = cleanup(source)
     second = cleanup(source)
     assert first["outputPath"] != second["outputPath"]
+    assert Path(first["outputPath"]).name == "voice_NoBreaths.wav"
+    assert Path(second["outputPath"]).name == "voice_2_NoBreaths.wav"
     assert all(path.parent == tmp_path and duration < 3 for path, duration in seen)
     assert sf.info(first["silencePath"]).frames == sf.info(first["outputPath"]).frames
     assert source.read_bytes() == original
@@ -371,11 +395,11 @@ def test_supervisor_removes_reserved_outputs_and_workspace_even_if_worker_cannot
     process = Process()
     def launch(command):
         commands.append(command)
-        token = command[command.index("--job-id") + 1]
+        output_base = command[command.index("--output-base") + 1]
         workspace = Path(command[command.index("--workspace") + 1])
         (workspace / "unfinished-temp").write_bytes(b"temp")
         for suffix in ("_SilenceRemoved.wav", "_NoBreaths.wav", "_breaths.csv", "_SilenceBreathsSilence.wav"):
-            (tmp_path / ("voice_AxisVO_" + token + suffix)).write_bytes(b"reserved")
+            (tmp_path / (output_base + suffix)).write_bytes(b"reserved")
         return process
 
     monkeypatch.setattr(module, "managed_process", launch)

@@ -256,12 +256,98 @@ def render_breaths(source, destination, regions):
                 offset += len(block)
 
 
+def _detect_silence_fast(sound, min_silence_len=100, silence_thresh=-45):
+    """Exact numpy equivalent of pydub.silence.detect_silence(..., seek_step=1)."""
+    from pydub.utils import db_to_float
+    seg_len = len(sound)
+    if seg_len < min_silence_len:
+        return []
+    thresh = db_to_float(silence_thresh) * sound.max_possible_amplitude
+    sw, ch, fr = sound.sample_width, sound.channels, sound.frame_rate
+    raw = sound._data
+    dtype_map = {1: np.int8, 2: "<i2", 4: "<i4"}
+    if sw not in dtype_map and sw != 3:
+        from pydub.silence import detect_silence
+        return detect_silence(sound, min_silence_len=min_silence_len, silence_thresh=silence_thresh)
+    n_frames = len(raw) // (sw * ch)
+    ms = np.arange(seg_len + 1, dtype=np.int64)
+    pos = np.floor(ms * (fr / 1000.0)).astype(np.int64)
+    bucket_sq = np.zeros(seg_len, dtype=np.float64)
+    # Process in 50-second chunks so memory stays bounded on long VOs.
+    chunk_ms = 50000
+    for m0 in range(0, seg_len, chunk_ms):
+        m1 = min(seg_len, m0 + chunk_ms)
+        f0 = int(pos[m0])
+        f1 = min(n_frames, int(pos[m1]))
+        if f1 <= f0:
+            continue
+        sub = raw[f0 * sw * ch:f1 * sw * ch]
+        if sw == 3:
+            b = np.frombuffer(sub, dtype=np.uint8).reshape(-1, 3)
+            v = (b[:, 0].astype(np.int32)
+                 | (b[:, 1].astype(np.int32) << 8)
+                 | (b[:, 2].astype(np.int32) << 16))
+            v = np.where(v >= 0x800000, v - 0x1000000, v)
+            frames = v.reshape(-1, ch)
+        else:
+            frames = np.frombuffer(sub, dtype=dtype_map[sw]).reshape(-1, ch)
+        if sw <= 2:
+            i64 = frames.astype(np.int64)
+            fsq = (i64 * i64).sum(axis=1, dtype=np.int64).astype(np.float64)
+        else:
+            f64 = frames.astype(np.float64)
+            fsq = (f64 * f64).sum(axis=1)
+        cs_chunk = np.empty(len(fsq) + 1, dtype=np.float64)
+        cs_chunk[0] = 0.0
+        np.cumsum(fsq, out=cs_chunk[1:])
+        rel_start = np.minimum(pos[m0:m1] - f0, len(fsq))
+        rel_end = np.minimum(pos[m0 + 1:m1 + 1] - f0, len(fsq))
+        bucket_sq[m0:m1] = cs_chunk[rel_end] - cs_chunk[rel_start]
+    cs = np.empty(seg_len + 1, dtype=np.float64)
+    cs[0] = 0.0
+    np.cumsum(bucket_sq, out=cs[1:])
+    sums = cs[min_silence_len:] - cs[:-min_silence_len]
+    counts = (pos[min_silence_len:] - pos[:-min_silence_len]) * ch
+    rms = np.sqrt(np.maximum(sums, 0.0) / np.maximum(counts, 1))
+    # audioop.rms truncates sqrt(mean(x^2)) to int, so verify borderline windows directly.
+    exact_zero = sums == 0.0
+    silent = np.where(exact_zero, 0.0 <= thresh, rms < thresh - 2.0)
+    ambig = np.flatnonzero(~exact_zero & (rms >= thresh - 2.0) & (rms <= thresh + 2.0))
+    for i in ambig:
+        silent[i] = sound[int(i):int(i) + min_silence_len].rms <= thresh
+    idx = np.flatnonzero(silent)
+    if len(idx) == 0:
+        return []
+    gaps = np.flatnonzero(np.diff(idx) > min_silence_len)
+    range_starts = np.r_[idx[0], idx[gaps + 1]]
+    range_ends = np.r_[idx[gaps], idx[-1]] + min_silence_len
+    return [[int(a), int(b)] for a, b in zip(range_starts, range_ends)]
+
+
+def _detect_nonsilent_fast(sound, min_silence_len=100, silence_thresh=-45):
+    silent_ranges = _detect_silence_fast(sound, min_silence_len=min_silence_len, silence_thresh=silence_thresh)
+    len_seg = len(sound)
+    if not silent_ranges:
+        return [[0, len_seg]]
+    if silent_ranges[0][0] == 0 and silent_ranges[0][1] == len_seg:
+        return []
+    prev_end = 0
+    nonsilent = []
+    for start_i, end_i in silent_ranges:
+        nonsilent.append([prev_end, start_i])
+        prev_end = end_i
+    if prev_end != len_seg:
+        nonsilent.append([prev_end, len_seg])
+    if nonsilent and nonsilent[0] == [0, 0]:
+        nonsilent.pop(0)
+    return nonsilent
+
+
 def silence_ranges(sound, keep_ms):
     """The ranges used by pydub split_on_silence, before consonant protection."""
-    from pydub.silence import detect_nonsilent
-    ranges = detect_nonsilent(sound, min_silence_len=100, silence_thresh=-45)
+    ranges = _detect_nonsilent_fast(sound, min_silence_len=100, silence_thresh=-45)
     if not ranges:
-        ranges = detect_nonsilent(sound, min_silence_len=100, silence_thresh=sound.dBFS - 16)
+        ranges = _detect_nonsilent_fast(sound, min_silence_len=100, silence_thresh=sound.dBFS - 16)
     ranges = [[a - keep_ms, b + keep_ms] for a, b in ranges]
     for left, right in zip(ranges, ranges[1:]):
         if right[0] < left[1]:
@@ -311,9 +397,8 @@ def remove_silence(source, destination, keep_ms=50, words=None):
     ranges = silence_ranges(sound, keep_ms)
     rms, hf, sr = measure_frames(source)
     ranges = protect_silence_edges(ranges, rms, hf, sr, len(sound), words or [])
-    combined = AudioSegment.empty()
-    for a, b in ranges:
-        combined += sound[a:b]
+    chunks = [sound[a:b]._data for a, b in ranges if b > a]
+    combined = sound._spawn(b"".join(chunks)) if chunks else sound
     if len(combined) == 0:
         combined = sound
     combined.export(destination, format="wav")
@@ -334,8 +419,8 @@ def transcribe_words(source, directory, progress=None):
     deadline = time.monotonic() + TRANSCRIBE_TIMEOUT_SECONDS
     with log_path.open("wb") as log:
         process = managed_process([sys.executable, "-u", str(Path(__file__).resolve().parent / "axis_whisperx.py"), str(source), "--output_dir", str(directory),
-                                 "--output_format", "json", "--model", "medium.en", "--compute_type", "int8",
-                                 "--batch_size", "8", "--device", "cpu", "--print_progress", "True"], log)
+                                 "--output_format", "json", "--model", "medium.en",
+                                 "--device", "auto", "--print_progress", "True"], log)
     try:
         while True:
             remaining = deadline - time.monotonic()
@@ -378,8 +463,23 @@ def cleanup_steps(mode, transcript=None):
     return steps
 
 
+OUTPUT_SUFFIXES = ("_SilenceRemoved.wav", "_NoBreaths.wav", "_breaths.csv", "_SilenceBreathsSilence.wav")
+
+
+def next_output_base(folder, stem):
+    """Choose a clean, collision-free output base path: <stem>, then <stem>_2, <stem>_3, ..."""
+    candidate = folder / stem
+    if not any(Path(str(candidate) + suffix).exists() for suffix in OUTPUT_SUFFIXES):
+        return candidate
+    for index in range(2, 10000):
+        candidate = folder / f"{stem}_{index}"
+        if not any(Path(str(candidate) + suffix).exists() for suffix in OUTPUT_SUFFIXES):
+            return candidate
+    return folder / f"{stem}_{uuid.uuid4().hex[:6]}"
+
+
 def cleanup(source, mode="both", keep_ms=50, transcript=None, output_dir=None, job_id=None, workspace=None,
-            progress_file=None):
+            progress_file=None, output_base=None):
     source = Path(source).resolve(strict=True)
     if mode not in MODES or type(keep_ms) is not int or not 0 <= keep_ms <= 5000:
         raise ValueError("Choose a cleanup mode and 0-5000 ms retained silence")
@@ -388,7 +488,12 @@ def cleanup(source, mode="both", keep_ms=50, transcript=None, output_dir=None, j
     folder = Path(output_dir).resolve() if output_dir else source.parent
     folder.mkdir(parents=True, exist_ok=True)
     # Exclusive creation reserves every output; even concurrent runs cannot overwrite files.
-    base = folder / (source.stem + "_AxisVO_" + (job_id or uuid.uuid4().hex[:12]))
+    if output_base:
+        base = folder / Path(output_base).name
+    elif job_id:
+        base = folder / f"{source.stem}_{job_id}"
+    else:
+        base = next_output_base(folder, source.stem)
     reserved = []
     progress = Progress(progress_file, cleanup_steps(mode, transcript))
     progress.write()
@@ -484,10 +589,8 @@ def run_job(args):
     source = args.input.resolve(strict=True)
     folder = args.output_dir.resolve() if args.output_dir else source.parent
     folder.mkdir(parents=True, exist_ok=True)
-    job_id = uuid.uuid4().hex
-    base = source.stem + "_AxisVO_" + job_id
-    outputs = [folder / (base + suffix) for suffix in
-               ("_SilenceRemoved.wav", "_NoBreaths.wav", "_breaths.csv", "_SilenceBreathsSilence.wav")]
+    base_path = next_output_base(folder, source.stem)
+    outputs = [Path(str(base_path) + suffix) for suffix in OUTPUT_SUFFIXES]
     if any(p.exists() for p in outputs):
         raise ValueError("Could not reserve unique cleanup outputs. Try again.")
     # The supervisor owns the workspace and output names, so even a terminated
@@ -496,7 +599,7 @@ def run_job(args):
         with tempfile.TemporaryDirectory(prefix="axis-vo-job-", dir=folder) as workspace:
             command = [sys.executable, str(Path(__file__).resolve()), "--worker", "--input", str(source),
                        "--mode", args.mode, "--keep-ms", str(args.keep_ms), "--output-dir", str(folder),
-                       "--job-id", job_id, "--workspace", workspace]
+                       "--output-base", base_path.name, "--workspace", workspace]
             if args.transcript:
                 command += ["--transcript", str(args.transcript)]
             if args.progress_file:
@@ -524,6 +627,7 @@ def main():
     parser.add_argument("--timeout-seconds", type=float, default=JOB_TIMEOUT_SECONDS)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--job-id", help=argparse.SUPPRESS)
+    parser.add_argument("--output-base", help=argparse.SUPPRESS)
     parser.add_argument("--workspace", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
@@ -531,7 +635,8 @@ def main():
             raise ValueError("Invalid cleanup deadline")
         if args.worker:
             print(json.dumps(cleanup(args.input, args.mode, args.keep_ms, args.transcript,
-                                     args.output_dir, args.job_id, args.workspace, args.progress_file)))
+                                     args.output_dir, args.job_id, args.workspace, args.progress_file,
+                                     args.output_base)))
         else:
             print(run_job(args), end="")
     except FileNotFoundError:

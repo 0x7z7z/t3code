@@ -107,3 +107,59 @@ def test_second_server_cannot_take_the_port():
             studio.Server(("127.0.0.1", first.server_address[1]), studio.Handler)
     finally:
         first.server_close()
+
+
+def test_available_models_detects_local_cache_and_prefers_most_accurate(tmp_path):
+    (tmp_path / "models--Systran--faster-whisper-large-v3").mkdir()
+    (tmp_path / "models--Systran--faster-whisper-medium.en").mkdir()
+    models, default = studio.available_models(tmp_path)
+    by_id = {m["id"]: m for m in models}
+    assert default == "large-v3"
+    assert by_id["large-v3"]["installed"] is True
+    assert by_id["medium.en"]["installed"] is True
+    assert by_id["small.en"]["installed"] is False
+    assert studio.checked_model("large-v3", tmp_path) == "large-v3"
+    with pytest.raises(ValueError):
+        studio.checked_model("../bad", tmp_path)
+
+
+def test_transcribe_only_mode_skips_cleanup_and_uses_selected_model(tmp_path):
+    source, _ = files(tmp_path)
+    seen_args = []
+
+    class CaptureWhisper(Whisper):
+        def __init__(self, args, **kwargs):
+            seen_args.append(list(args))
+            super().__init__(args, **kwargs)
+
+    job = studio.Job(source, "transcribe", 50, True, model="large-v3")
+    with (
+        patch.object(job, "clean", side_effect=AssertionError("cleanup should not run")),
+        patch.object(studio.subprocess, "Popen", CaptureWhisper),
+    ):
+        job.run()
+    assert job.phase == "done", job.error
+    assert seen_args[0][seen_args[0].index("--model") + 1] == "large-v3"
+    assert Path(job.result["transcript"]["srt"]).name == "VO Test Zoë_transcript.srt"
+    assert job.result["transcribedPath"] == str(source)
+
+
+def test_transcript_target_picks_requested_cleanup_version(tmp_path):
+    source = tmp_path / "voice.wav"
+    silence = tmp_path / "voice_SilenceRemoved.wav"
+    breaths = tmp_path / "voice_NoBreaths.wav"
+    final = tmp_path / "voice_SilenceBreathsSilence.wav"
+    for p in (source, silence, breaths, final):
+        p.write_bytes(b"audio")
+
+    for target, expected in (("silence", silence), ("breaths", breaths), ("original", source), ("final", final)):
+        job = studio.Job(source, "sandwich", 50, True, model="large-v3", transcript_target=target)
+        fake_clean = {"outputPath": str(final), "silencePath": str(silence), "breathsPath": str(breaths)}
+        with (
+            patch.object(job, "clean", return_value=fake_clean),
+            patch.object(studio.subprocess, "Popen", Whisper),
+        ):
+            job.run()
+        assert job.phase == "done", job.error
+        assert job.result["transcribedPath"] == str(expected)
+        assert Path(job.result["transcript"]["srt"]).name == expected.stem + "_transcript.srt"

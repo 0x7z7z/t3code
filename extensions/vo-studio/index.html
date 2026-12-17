@@ -118,7 +118,8 @@
         flex-wrap: wrap;
       }
       input[type="text"],
-      input[type="number"] {
+      input[type="number"],
+      select {
         background: var(--field);
         border: 1px solid var(--line);
         color: var(--text);
@@ -126,6 +127,25 @@
         padding: 9px 12px;
         font: inherit;
         min-width: 0;
+      }
+      select {
+        width: 100%;
+        cursor: pointer;
+      }
+      .subsettings {
+        margin-top: 12px;
+        padding: 12px 14px;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: var(--field);
+        display: grid;
+        gap: 12px;
+      }
+      .subsettings label.sub {
+        display: block;
+        font-size: 13px;
+        font-weight: 600;
+        margin-bottom: 5px;
       }
       #path {
         flex: 1 1 260px;
@@ -430,7 +450,7 @@
       </section>
 
       <section class="card" aria-labelledby="removeTitle">
-        <h2 id="removeTitle">2. What to remove</h2>
+        <h2 id="removeTitle">2. What to do</h2>
         <div class="modes" role="radiogroup" aria-labelledby="removeTitle">
           <label class="mode">
             <input type="radio" name="mode" value="sandwich" checked />
@@ -452,6 +472,14 @@
             <b>Breaths only</b>
             <span>Lowers breaths and keeps the exact length, so it still lines up.</span>
           </label>
+          <label class="mode" style="grid-column: 1 / -1">
+            <input type="radio" name="mode" value="transcribe" />
+            <b>Transcribe only</b>
+            <span
+              >Makes SRT, TXT, VTT and JSON transcripts without cleaning or changing the
+              audio.</span
+            >
+          </label>
         </div>
 
         <div class="setting" id="keepSetting">
@@ -472,17 +500,31 @@
           <div class="muted">50 ms is tight and punchy. 150–250 ms sounds more relaxed.</div>
         </div>
 
-        <div class="setting">
+        <div class="setting" id="transcriptCheckWrap">
           <label class="check">
             <input type="checkbox" id="transcript" />
             <span>
-              <b>Also make a transcript of the cleaned VO</b><br />
+              <b>Also make a transcript</b><br />
               <span class="muted"
-                >Runs last, on the finished file, so every word's timing matches it. Saves SRT, TXT,
-                VTT and JSON next to it. Takes about as long again as the cleanup.</span
+                >Saves SRT, TXT, VTT and JSON next to the chosen version. Uses your GPU
+                automatically.</span
               >
             </span>
           </label>
+        </div>
+
+        <div class="subsettings" id="transcriptOptions" hidden>
+          <div id="transcriptTargetWrap">
+            <label class="sub" for="transcriptTarget">Which version to transcribe</label>
+            <select id="transcriptTarget"></select>
+          </div>
+          <div>
+            <label class="sub" for="modelSelect">WhisperX model</label>
+            <select id="modelSelect"></select>
+            <div class="muted" style="margin-top: 4px">
+              <code>large-v3</code> gives the highest accuracy for names and proper nouns.
+            </div>
+          </div>
         </div>
       </section>
 
@@ -505,7 +547,7 @@
       <section class="card" id="resultCard" hidden style="margin-top: 16px">
         <h2>Done</h2>
         <div class="stats" id="stats"></div>
-        <div class="compare">
+        <div class="compare" id="comparePlayers">
           <div>
             <span class="muted">Before</span
             ><audio id="beforePlayer" controls preload="none"></audio>
@@ -515,7 +557,7 @@
           </div>
         </div>
         <ul class="files" id="files"></ul>
-        <button class="link" id="again" style="margin-top: 12px">Clean another VO</button>
+        <button class="link" id="again" style="margin-top: 12px">Process another VO</button>
       </section>
     </main>
 
@@ -618,12 +660,84 @@
       $("usePath").onclick = () => check($("path").value);
       $("path").onkeydown = (event) => event.key === "Enter" && check($("path").value);
 
+      const MODE_TARGETS = {
+        sandwich: [
+          ["final", "Final cleaned VO (Silence, breaths, then silence)"],
+          ["silence", "Silence-only copy"],
+          ["breaths", "Breath-cleaned copy"],
+          ["original", "Original VO (unchanged)"],
+        ],
+        both: [
+          ["final", "Final cleaned VO (Silence, then breaths)"],
+          ["silence", "Silence-only copy"],
+          ["original", "Original VO (unchanged)"],
+        ],
+        silence: [
+          ["final", "Silence-only copy"],
+          ["original", "Original VO (unchanged)"],
+        ],
+        breaths: [
+          ["final", "Breath-cleaned copy"],
+          ["original", "Original VO (unchanged)"],
+        ],
+      };
+      let modelsLoaded = false;
+
       function mode() {
         return document.querySelector("input[name=mode]:checked").value;
       }
+      function updateActionLabel() {
+        const running = isRunning();
+        const isTranscribe = mode() === "transcribe";
+        $("clean").textContent = running
+          ? isTranscribe
+            ? "Transcribing..."
+            : "Cleaning..."
+          : isTranscribe
+            ? "Transcribe VO"
+            : "Clean VO";
+      }
+      function syncTranscriptTargets() {
+        const options = MODE_TARGETS[mode()] || [];
+        const select = $("transcriptTarget");
+        const previous = select.value || store("axis.transcriptTarget") || "final";
+        select.replaceChildren(
+          ...options.map(([value, label]) => {
+            const opt = document.createElement("option");
+            opt.value = value;
+            opt.textContent = label;
+            return opt;
+          }),
+        );
+        if (options.some(([value]) => value === previous)) select.value = previous;
+      }
+      function populateModels(models, defaultModel) {
+        if (!models || !models.length || modelsLoaded) return;
+        modelsLoaded = true;
+        const select = $("modelSelect");
+        const saved = store("axis.model");
+        select.replaceChildren(
+          ...models.map((m) => {
+            const opt = document.createElement("option");
+            opt.value = m.id;
+            opt.textContent =
+              m.label + (m.installed ? " (installed)" : " (downloads on first use)");
+            return opt;
+          }),
+        );
+        if (saved && models.some((m) => m.id === saved)) select.value = saved;
+        else if (defaultModel) select.value = defaultModel;
+      }
       function syncMode() {
-        $("keepSetting").hidden = mode() === "breaths";
-        store("axis.mode", mode());
+        const current = mode();
+        const isTranscribe = current === "transcribe";
+        $("keepSetting").hidden = current === "breaths" || isTranscribe;
+        $("transcriptCheckWrap").hidden = isTranscribe;
+        $("transcriptTargetWrap").hidden = isTranscribe;
+        $("transcriptOptions").hidden = !isTranscribe && !$("transcript").checked;
+        if (!isTranscribe) syncTranscriptTargets();
+        updateActionLabel();
+        store("axis.mode", current);
       }
       for (const input of document.querySelectorAll("input[name=mode]")) input.onchange = syncMode;
       $("keepRange").oninput = () => {
@@ -634,22 +748,32 @@
         $("keepRange").value = Math.min(500, Number($("keepNumber").value) || 0);
         store("axis.keep", Number($("keepNumber").value));
       };
-      $("transcript").onchange = () => store("axis.transcript", $("transcript").checked);
+      $("transcript").onchange = () => {
+        store("axis.transcript", $("transcript").checked);
+        syncMode();
+      };
+      $("transcriptTarget").onchange = () =>
+        store("axis.transcriptTarget", $("transcriptTarget").value);
+      $("modelSelect").onchange = () => store("axis.model", $("modelSelect").value);
 
       function isRunning() {
         return lastPhase === "cleanup" || lastPhase === "transcript";
       }
       $("clean").onclick = () => {
-        const keepMs = Math.round(Number($("keepNumber").value));
-        if (!Number.isInteger(keepMs) || keepMs < 0 || keepMs > 5000)
+        const current = mode();
+        const isTranscribe = current === "transcribe";
+        const keepMs = isTranscribe ? 50 : Math.round(Number($("keepNumber").value));
+        if (!isTranscribe && (!Number.isInteger(keepMs) || keepMs < 0 || keepMs > 5000))
           return showError("Silence to keep must be between 0 and 5000 ms.");
         showError("");
         $("clean").disabled = true;
         api("/api/run", {
           path: source.path,
-          mode: mode(),
+          mode: current,
           keepMs,
-          transcript: $("transcript").checked,
+          transcript: isTranscribe || $("transcript").checked,
+          model: $("modelSelect").value || undefined,
+          transcriptTarget: isTranscribe ? "original" : $("transcriptTarget").value || "final",
         })
           .then(() => {
             $("resultCard").hidden = true;
@@ -680,7 +804,7 @@
         const running = isRunning();
         $("progressCard").hidden = !running;
         $("clean").disabled = !source || running;
-        $("clean").textContent = running ? "Cleaning..." : "Clean VO";
+        updateActionLabel();
         if (!job) return;
         if (running) {
           $("bar").value = job.percent;
@@ -715,13 +839,21 @@
         if (!r || $("resultCard").dataset.shown === r.outputPath + job.elapsed) return;
         $("resultCard").dataset.shown = r.outputPath + job.elapsed;
         $("resultCard").hidden = false;
-        const saved = r.beforeSeconds - r.afterSeconds;
-        const stats = [
-          [clock(r.beforeSeconds) + " → " + clock(r.afterSeconds), "Length before → after"],
-          [saved > 0.5 ? clock(saved) : "0:00", "Time cut"],
-        ];
-        if (job.mode !== "silence") stats.push([String(r.regions), "Breaths lowered"]);
-        stats.push([clock(job.elapsed), "Took"]);
+        const isTranscribe = job.mode === "transcribe";
+        const stats = [];
+        if (isTranscribe) {
+          if (r.beforeSeconds) stats.push([clock(r.beforeSeconds), "Audio length"]);
+          stats.push([r.model || job.model || "default", "WhisperX model"]);
+          stats.push([clock(job.elapsed), "Took"]);
+        } else {
+          const saved = r.beforeSeconds - r.afterSeconds;
+          stats.push(
+            [clock(r.beforeSeconds) + " → " + clock(r.afterSeconds), "Length before → after"],
+            [saved > 0.5 ? clock(saved) : "0:00", "Time cut"],
+          );
+          if (job.mode !== "silence") stats.push([String(r.regions), "Breaths lowered"]);
+          stats.push([clock(job.elapsed), "Took"]);
+        }
         $("stats").replaceChildren(
           ...stats.map(([value, label]) => {
             const box = document.createElement("div");
@@ -732,32 +864,55 @@
             return box;
           }),
         );
-        $("beforePlayer").src = audioUrl(job.source);
-        $("afterPlayer").src = audioUrl(r.outputPath);
-        const files = [["Cleaned VO", r.outputPath]];
-        if (r.silencePath && r.silencePath !== r.outputPath)
-          files.push(["Silence-only copy", r.silencePath]);
-        if (r.breathsPath && r.breathsPath !== r.outputPath)
-          files.push(["Breath-cleaned copy", r.breathsPath]);
-        if (r.regionsPath) files.push(["Breath list (CSV)", r.regionsPath]);
+        $("comparePlayers").hidden = isTranscribe;
+        if (!isTranscribe) {
+          $("beforePlayer").src = audioUrl(job.source);
+          $("afterPlayer").src = audioUrl(r.outputPath);
+        }
+        const files = [];
+        if (!isTranscribe) {
+          files.push(["Cleaned VO", r.outputPath, true]);
+          if (r.silencePath && r.silencePath !== r.outputPath)
+            files.push(["Silence-only copy", r.silencePath, true]);
+          if (r.breathsPath && r.breathsPath !== r.outputPath)
+            files.push(["Breath-cleaned copy", r.breathsPath, true]);
+          if (r.regionsPath) files.push(["Breath list (CSV)", r.regionsPath, false]);
+        }
         const t = r.transcript || {};
-        if (t.srt) files.push(["Transcript (SRT subtitles)", t.srt]);
-        if (t.txt) files.push(["Transcript (plain text)", t.txt]);
-        if (t.json) files.push(["Transcript with word timings (JSON)", t.json]);
+        const fromNote =
+          !isTranscribe && r.transcribedPath ? " — " + baseName(r.transcribedPath) : "";
+        if (t.srt) files.push(["Transcript (SRT subtitles)" + fromNote, t.srt, false]);
+        if (t.txt) files.push(["Transcript (plain text)" + fromNote, t.txt, false]);
+        if (t.vtt) files.push(["Transcript (VTT subtitles)" + fromNote, t.vtt, false]);
+        if (t.json) files.push(["Transcript with word timings (JSON)" + fromNote, t.json, false]);
         $("files").replaceChildren(
-          ...files.map(([label, path]) => {
+          ...files.map(([label, path, canTranscribe]) => {
             const item = document.createElement("li");
             const text = document.createElement("span");
             const b = document.createElement("b");
             b.textContent = label;
             text.append(b, path);
+            if (canTranscribe) {
+              const tr = document.createElement("button");
+              tr.textContent = "Transcribe";
+              tr.title = "Load this version in Transcribe only mode";
+              tr.onclick = () => {
+                const radio = document.querySelector("input[name=mode][value=transcribe]");
+                if (radio) radio.checked = true;
+                syncMode();
+                check(path).then(() => window.scrollTo({ top: 0, behavior: "smooth" }));
+              };
+              item.append(text, tr);
+            } else {
+              item.append(text);
+            }
             const open = document.createElement("button");
             open.textContent = "Open";
             open.onclick = () => api("/api/open", { path }).catch((e) => showError(e.message));
             const reveal = document.createElement("button");
             reveal.textContent = "Show in folder";
             reveal.onclick = () => api("/api/reveal", { path }).catch((e) => showError(e.message));
-            item.append(text, open, reveal);
+            item.append(open, reveal);
             return item;
           }),
         );
@@ -770,6 +925,7 @@
           .then((data) => {
             $("setup").textContent = data.setup || "";
             $("setup").hidden = !data.setup;
+            populateModels(data.models, data.defaultModel);
             renderJob(data.job);
             if (isRunning()) polling = setTimeout(poll, 1000);
           })
