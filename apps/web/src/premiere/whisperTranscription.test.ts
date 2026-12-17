@@ -83,8 +83,11 @@ it("builds versioned artifact instructions with source mapping, optional script 
     '"requestId":"job"',
     "--compute_type int8",
     "Plan mode",
+    "axis_whisperx.py",
+    "Never call python -m whisperx directly",
   ])
     expect(prompt).toContain(phrase);
+  expect(prompt).not.toContain("py -3.12 -m whisperx");
   expect(whisperPrompt(context, "job", paths, false)).toContain("Script correction is OFF");
   expect(whisperPrompt(context, "job", paths, false)).not.toContain(
     "Find the authoritative video script",

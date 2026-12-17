@@ -209,7 +209,7 @@ class Job:
         log_path = work / "whisperx.log"
         with open(log_path, "wb") as log:
             self.process = subprocess.Popen(
-                [sys.executable, "-u", "-m", "whisperx", str(audio), "--output_dir", str(work),
+                [sys.executable, "-u", str(TOOLS / "axis_whisperx.py"), str(audio), "--output_dir", str(work),
                  "--output_format", "all", "--model", "medium.en", "--compute_type", "int8",
                  "--batch_size", "8", "--device", "cpu", "--print_progress", "True"],
                 stdout=log, stderr=subprocess.STDOUT, **NO_WINDOW)
@@ -415,10 +415,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send(404, {"error": "Not found"})
 
 
+class Server(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR lets a second server bind a port that is already in use, so a
+    # second double-click started another copy instead of showing the running one.
+    allow_reuse_address = os.name != "nt"
+
+
 def main():
     url = f"http://127.0.0.1:{PORT}/"
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+        server = Server(("127.0.0.1", PORT), Handler)
     except OSError:
         webbrowser.open(url)  # Already running: just show it.
         return

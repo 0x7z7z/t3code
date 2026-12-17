@@ -2,6 +2,7 @@ import importlib.util
 import threading
 from pathlib import Path
 from unittest.mock import patch
+import pytest
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("axis_vo_studio", HERE / "server.py")
@@ -16,7 +17,8 @@ class Whisper:
 
     def __init__(self, args, **_):
         output = Path(args[args.index("--output_dir") + 1])
-        audio = Path(args[args.index("-m") + 2])
+        assert Path(args[2]).name == "axis_whisperx.py"  # Never bare "-m whisperx": see axis_whisperx.py.
+        audio = Path(args[3])
         (output / (audio.stem + ".srt")).write_text("captions", encoding="utf-8")
 
     def poll(self):
@@ -96,3 +98,12 @@ def test_server_module_loads_without_the_cleanup_engine():
     # The engine is imported on first use, so a missing package cannot stop the page opening.
     assert "axis_vo_cleanup" not in studio.__dict__
     assert isinstance(studio.engine, studio._Engine)
+
+
+def test_second_server_cannot_take_the_port():
+    first = studio.Server(("127.0.0.1", 0), studio.Handler)
+    try:
+        with pytest.raises(OSError):
+            studio.Server(("127.0.0.1", first.server_address[1]), studio.Handler)
+    finally:
+        first.server_close()

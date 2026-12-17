@@ -333,7 +333,7 @@ def transcribe_words(source, directory, progress=None):
     percent, raw, aligning, read_to = None, None, False, 0
     deadline = time.monotonic() + TRANSCRIBE_TIMEOUT_SECONDS
     with log_path.open("wb") as log:
-        process = managed_process([sys.executable, "-u", "-m", "whisperx", str(source), "--output_dir", str(directory),
+        process = managed_process([sys.executable, "-u", str(Path(__file__).resolve().parent / "axis_whisperx.py"), str(source), "--output_dir", str(directory),
                                  "--output_format", "json", "--model", "medium.en", "--compute_type", "int8",
                                  "--batch_size", "8", "--device", "cpu", "--print_progress", "True"], log)
     try:
